@@ -19,7 +19,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, RotateCcw, ArrowLeft } from 'lucide-react';
 import { toast } from 'sonner';
-import { BI_PRINT_CSS, MIN_ROWS, amt, dayFmt } from '../../lib/billingInvoicePrint';
+import { BI_PRINT_CSS, BI_TOTAL_PAD, BI_GRAND_PAD_TOP, MIN_ROWS, amt, dayFmt } from '../../lib/billingInvoicePrint';
 import { PRINT_CHROME_CSS, printBirHeaderHtml, printFooterHtml, COMPANY_BIR } from '../../lib/printChrome';
 import { cubicKeys, cubicBreakdownText, isLoadBasis, perLoadAmount, lineQty, lineUnit } from '../../lib/units';
 import { UnitDatalist, UNIT_DATALIST_ID, PriceBasisSelect } from '../CubicFields';
@@ -130,10 +130,10 @@ const PAPER_CSS = `${scopeCss(PRINT_CHROME_CSS + BI_PRINT_CSS, '.bip-paper')}
 
 /* ---- totals box ---- */
 .bip-paper .bi-totals td.v { padding: 0; }
-.bip-paper .bi-totals td.v.bip-ro { padding: 2px 6px; }
-.bip-paper .bi-totals td.v input.bip-in { width: 100%; text-align: right; padding: 2px 6px !important; }
+.bip-paper .bi-totals td.v.bip-ro { padding: ${BI_TOTAL_PAD}; }
+.bip-paper .bi-totals td.v input.bip-in { width: 100%; text-align: right; padding: ${BI_TOTAL_PAD} !important; }
 .bip-paper .bi-totals tr.grand td.v { padding: 0; }
-.bip-paper .bi-totals tr.grand td.v input.bip-in { font-weight: bold !important; padding: 6px 6px 2px !important; }
+.bip-paper .bi-totals tr.grand td.v input.bip-in { font-weight: bold !important; padding: ${BI_GRAND_PAD_TOP} 6px 1px !important; }
 .bip-paper .bip-edited { display: inline-flex; align-items: center; gap: 3px; margin-right: 6px; padding: 1px 6px; vertical-align: middle;
   font: 600 10px/1.3 Arial, Helvetica, sans-serif; color: #92400e; background: #fef3c7; border: 1px solid #fcd34d; border-radius: 999px; white-space: nowrap; }
 .bip-paper .bip-edited button { padding: 0 !important; border: 0 !important; background: none !important; color: #92400e !important; cursor: pointer;

@@ -82,51 +82,74 @@ export const amt = (v: number | string | null | undefined): string => {
 // The booklet's ruled lines run on whether or not the invoice fills them.
 export const MIN_ROWS = 10;
 
+// The totals box's cell padding, shared with the on-screen entry page (its inline fields take the padding the
+// printed cell has, so a line of the box is the same height on screen and on paper).
+export const BI_TOTAL_PAD = '1px 6px';
+export const BI_GRAND_PAD_TOP = '4px';
+
 // The invoice's own content styles and the constants its layout depends on. Exported so the on-screen entry page
 // (crm/BillingInvoiceEditor) is drawn with the SAME rules as the paper; the print below uses them unchanged.
+//
+// SIZED TO ONE A4 PAGE. A normal invoice -- up to about 12 item lines -- prints on a single sheet with the
+// letterhead, the table, the totals box, the signatures, the fine print and the footer all on it. That is what the
+// spacing below is tuned for: the layout, the order of the blocks and the type are the booklet's; only the margins,
+// paddings and a few type sizes are tight. (.print-header and .print-body are the shared chrome's, overridden here
+// for THIS document only -- the stylesheet is per print window, so no other document moves.)
+// A longer invoice runs on to a second page: the item table breaks between rows (never through one), its header row
+// repeats, and the totals box, signatures and fine print stay together on the last page.
 export const BI_PRINT_CSS = `
   * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-  .bi-title { text-align: center; font-size: 15pt; font-weight: bold; letter-spacing: 2px; margin: 10px 0 4px; }
+  .print-header { padding: 6px 0 8px; }
+  .print-body { padding: 4px 2px 4px; }
+  .bi-title { text-align: center; font-size: 15pt; font-weight: bold; letter-spacing: 2px; margin: 4px 0 3px; }
   /* Identical treatment to the DR's badge — this is the same family of document and must be
      recognisable as a working copy at a glance. */
-  .bi-copy { text-align: center; margin: 0 0 8px; }
+  .bi-copy { text-align: center; margin: 0 0 6px; }
   .bi-copy span { display: inline-block; border: 1px solid #555; border-radius: 2px; padding: 1px 9px;
                   font-size: 8pt; font-weight: bold; letter-spacing: 1.2px; text-transform: uppercase; color: #333; }
-  .bi-topline { display: flex; justify-content: space-between; align-items: flex-end; margin: 6px 0 10px; font-size: 11pt; }
+  .bi-topline { display: flex; justify-content: space-between; align-items: flex-end; margin: 4px 0 7px; font-size: 11pt; }
   .bi-no { font-weight: bold; }
   .bi-no .num { color: #c1121f; font-size: 14pt; font-weight: bold; letter-spacing: 1px; }
   .bi-date .val { display: inline-block; min-width: 170px; border-bottom: 1px solid #000; padding: 0 4px; text-align: center; }
   /* CASH / CHARGE, boxed ticks like the booklet. */
-  .bi-sale { display: flex; gap: 22px; font-size: 10.5pt; margin: 2px 0 10px; }
+  .bi-sale { display: flex; gap: 22px; font-size: 10.5pt; margin: 0 0 7px; }
   .bi-sale label { font-weight: bold; }
   .tick { display: inline-block; width: 14px; height: 14px; line-height: 14px; text-align: center;
           border: 1px solid #000; font-weight: bold; margin-right: 5px; vertical-align: -2px; }
-  .bi-field { display: flex; align-items: flex-end; gap: 6px; margin-bottom: 7px; font-size: 11pt; }
+  .bi-field { display: flex; align-items: flex-end; gap: 6px; margin-bottom: 5px; font-size: 11pt; }
   .bi-field .lbl { font-weight: bold; white-space: nowrap; }
   .bi-field .val { flex: 1; border-bottom: 1px solid #000; padding: 0 4px; min-height: 16px; }
   .bi-field.half { display: inline-flex; width: 48%; }
   .bi-row2 { display: flex; gap: 4%; }
-  .bi-billed { font-weight: bold; font-size: 10pt; letter-spacing: 1px; margin: 12px 0 6px; }
-  table.bi-items { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 10.5pt; }
-  table.bi-items th, table.bi-items td { border: 1px solid #000; padding: 4px 6px; vertical-align: top; }
+  .bi-billed { font-weight: bold; font-size: 10pt; letter-spacing: 1px; margin: 8px 0 4px; }
+  table.bi-items { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 10.5pt; }
+  table.bi-items th, table.bi-items td { border: 1px solid #000; padding: 2px 6px; vertical-align: top; }
   table.bi-items th { text-align: center; font-weight: bold; letter-spacing: 0.5px; }
+  /* More lines than one page holds: break between rows, repeat the header row on the next page. */
+  table.bi-items thead { display: table-header-group; }
+  table.bi-items tr { break-inside: avoid; page-break-inside: avoid; }
   .c-qty { width: 56px; text-align: center; }
   .c-unit { width: 64px; text-align: center; }
   .c-money { width: 96px; text-align: right; }
-  /* The totals column sits under the amount column, as on the form. */
-  .bi-totals { width: 52%; margin-left: auto; margin-top: 10px; border-collapse: collapse; font-size: 10.5pt; }
-  .bi-totals td { padding: 2px 6px; }
+  /* The totals column sits under the amount column, as on the form. It is never split across pages, and the
+     signatures and fine print stay with it, so the whole closing block lands on the last page together. */
+  .bi-totals { width: 52%; margin-left: auto; margin-top: 8px; border-collapse: collapse; font-size: 10pt;
+               break-inside: avoid; page-break-inside: avoid; }
+  .bi-totals td { padding: ${BI_TOTAL_PAD}; }
   .bi-totals td.k { text-align: right; }
   .bi-totals td.v { width: 120px; text-align: right; border-bottom: 1px solid #000; }
-  .bi-totals tr.grand td { font-weight: bold; font-size: 11.5pt; padding-top: 6px; }
+  .bi-totals tr.grand td { font-weight: bold; font-size: 11pt; padding-top: ${BI_GRAND_PAD_TOP}; }
   .bi-totals tr.grand td.v { border-top: 1px solid #000; border-bottom: 3px double #000; }
   .bi-terms { margin-top: 12px; font-size: 10pt; }
-  .bi-signs { display: flex; justify-content: space-between; gap: 40px; margin-top: 44px; }
+  .bi-signs { display: flex; justify-content: space-between; gap: 40px; margin-top: 32px;
+              break-inside: avoid; page-break-inside: avoid; break-before: avoid; page-break-before: avoid; }
   .bi-sign { flex: 1; text-align: center; }
   .bi-sign .line { border-bottom: 1px solid #000; height: 1px; }
   .bi-sign .cap { font-size: 9.5pt; margin-top: 4px; }
-  .bi-fine { margin-top: 18px; text-align: center; font-size: 9pt; font-weight: bold; letter-spacing: 0.5px; }
-  .bi-foot-note { margin-top: 6px; text-align: center; font-size: 7.5pt; color: #333; line-height: 1.35; }
+  .bi-fine { margin-top: 10px; text-align: center; font-size: 9pt; font-weight: bold; letter-spacing: 0.5px;
+             break-before: avoid; page-break-before: avoid; }
+  .bi-foot-note { margin-top: 4px; text-align: center; font-size: 7.5pt; color: #333; line-height: 1.35;
+                  break-inside: avoid; page-break-inside: avoid; break-before: avoid; page-break-before: avoid; }
   .bi-void { position: fixed; top: 40%; left: 0; right: 0; text-align: center; font-size: 56pt;
              font-weight: bold; color: rgba(193,18,31,0.22); letter-spacing: 10px; transform: rotate(-18deg); }
 `;
