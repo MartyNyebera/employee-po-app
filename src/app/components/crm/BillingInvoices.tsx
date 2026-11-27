@@ -8,21 +8,21 @@
 // stays editable so the accountant can match the PO exactly. What is stored and printed is what the
 // boxes show when she saves; the server recomputes nothing but the line amounts.
 //
-// A BI is always raised from a DR, which is what ties it to one trading deal or project and means
-// the line descriptions never get retyped.
+// A BI is raised from a DR (its lines are carried over, never retyped) or WITHOUT one (a service or
+// progress billing: the client is picked, and the lines are typed or pulled from a deal's purchase
+// requests). Either way the invoice carries its own link to the trading deal or project it bills.
+// The entry screen is crm/BillingInvoiceEditor: an editable copy of the printed page.
 //
 // Two screens, one file, because they are two views of the same rows: BillingInvoices is the
 // document list, Receivables is the money.
 // ============================================================================
 
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import { Plus, Printer, Ban, FileText, Search, Coins, ChevronDown, ChevronRight, AlertTriangle, RotateCcw } from 'lucide-react';
+import { Plus, Printer, Ban, Search, Coins, ChevronDown, ChevronRight, AlertTriangle } from 'lucide-react';
 import { toast } from 'sonner';
 import { printBillingInvoice } from '../../lib/billingInvoicePrint';
 import { ExportXlsxButton } from '../ExportXlsxButton';
-import { cubicKeys, cubicBreakdownText, isLoadBasis, perLoadAmount } from '../../lib/units';
-import { UnitDatalist, UNIT_DATALIST_ID, PriceBasisSelect } from '../CubicFields';
-import { computeBiTotals, type BiBox, type VatTreatment, type Withholding } from '../../lib/biTotals';
+import { BillingInvoiceEditor, type DrOption } from './BillingInvoiceEditor';
 import { S, Modal, Field, TextInput, TextArea, PrimaryBtn, GhostBtn, pill, peso, TableScroll, tightTh, tightTd, stickyTh, stickyTd, shortDate, oneLine } from './crmKit';
 
 type Api = <T = any>(path: string, init?: RequestInit) => Promise<T>;
@@ -52,8 +52,11 @@ export interface Payment {
 
 export interface Bi {
   id: number; serialNo?: string | null; biNumber: string;
-  deliveryReceiptId: number; drNumber?: string | null; drDate?: string | null;
-  sourceKind: 'trading' | 'project'; sourceName?: string | null;
+  // null when the invoice was raised without a delivery receipt.
+  deliveryReceiptId: number | null; drNumber?: string | null; drDate?: string | null;
+  // What it bills: its own link to a trading deal or project. null when it is tied to neither.
+  sourceKind: 'trading' | 'project' | null; sourceName?: string | null;
+  tradingId?: string | null; projectId?: string | null;
   customerId?: string | null;
   billedTo: string; billedAddress?: string | null; billedTin?: string | null;
   saleType: 'cash' | 'charge' | string;
@@ -71,20 +74,6 @@ export interface Bi {
   createdBy?: string | null; createdAt?: string | null;
   voidedAt?: string | null; voidedBy?: string | null; voidReason?: string | null;
   payments?: Payment[];
-}
-
-interface DrOption {
-  id: number; drNumber: string; drDate: string; deliveredTo: string;
-  sourceKind: string; sourceName?: string | null; voidedAt?: string | null;
-}
-
-interface SourceDr {
-  drId: number; drNumber: string; drDate: string;
-  sourceKind: string; sourceName?: string | null;
-  customerId?: string | null;
-  billedTo: string; billedAddress: string; billedTin: string; paymentTerms: string;
-  items: BiLine[];
-  existingInvoices: { id: number; biNumber: string; voidedAt?: string | null }[];
 }
 
 const todayLocal = () => {
@@ -192,12 +181,17 @@ export function BillingInvoices({ api, isAdmin }: { api: Api; isAdmin: boolean }
     if (!r.ok) toast.error(r.error || 'Could not open the print window');
   };
 
+  // Writing a new invoice takes over the screen: the page is an A4 sheet and needs the room.
+  if (creating) {
+    return <BillingInvoiceEditor api={api} drs={drs} onClose={() => setCreating(false)} onCreated={() => { setCreating(false); load(); }} />;
+  }
+
   return (
     <div style={S.page}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '24px' }}>
         <div>
           <h1 style={S.h1}>Billing Invoices</h1>
-          <p style={S.sub}>Raised from a delivery receipt. The figures mirror the client&rsquo;s purchase order; the number comes from the booklet.</p>
+          <p style={S.sub}>Raised from a delivery receipt, or without one. The figures mirror the client&rsquo;s purchase order; the number comes from the booklet.</p>
         </div>
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
           {/* The invoices on screen, in screen order: the search box applies. */}
@@ -241,7 +235,7 @@ export function BillingInvoices({ api, isAdmin }: { api: Api; isAdmin: boolean }
                     {bi.billedTin ? <div style={{ fontSize: '11px', color: '#8a8a8a', whiteSpace: 'nowrap' }}>TIN {bi.billedTin}</div> : null}
                   </td>
                   <td style={{ ...tightTd, maxWidth: '200px' }}>
-                    <div style={{ whiteSpace: 'nowrap' }}>{bi.drNumber || '—'}</div>
+                    <div style={{ whiteSpace: 'nowrap' }}>{bi.drNumber || <span style={{ color: '#8a8a8a' }}>No DR</span>}</div>
                     <div style={{ fontSize: '11px', color: '#8a8a8a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={bi.sourceName || undefined}>{bi.sourceName || ''}</div>
                   </td>
                   <td style={{ ...tightTd, textTransform: 'capitalize', whiteSpace: 'nowrap' }}>{bi.saleType}</td>
@@ -261,12 +255,6 @@ export function BillingInvoices({ api, isAdmin }: { api: Api; isAdmin: boolean }
           </tbody>
         </table>
       </TableScroll>
-
-      {creating && (
-        <CreateBiModal api={api} drs={drs}
-          onClose={() => setCreating(false)}
-          onCreated={() => { setCreating(false); load(); }} />
-      )}
 
       {voiding && (
         <Modal title={`Void BI No. ${voiding.biNumber}`} onClose={() => setVoiding(null)}
@@ -291,336 +279,6 @@ export function BillingInvoices({ api, isAdmin }: { api: Api; isAdmin: boolean }
         </Modal>
       )}
     </div>
-  );
-}
-
-// ============================================================================
-// 2. CREATE. Order of the form follows the order of the work: pick the delivery, let the lines
-// pre-fill, type the prices and the PO's tax figures, then write the booklet number on it.
-// ============================================================================
-function CreateBiModal({ api, drs, onClose, onCreated }: {
-  api: Api; drs: DrOption[]; onClose: () => void; onCreated: () => void;
-}) {
-  const [drId, setDrId] = useState('');
-  const [src, setSrc] = useState<SourceDr | null>(null);
-  const [pulling, setPulling] = useState(false);
-  const [items, setItems] = useState<BiLine[]>([]);
-
-  const [billedTo, setBilledTo] = useState('');
-  const [billedAddress, setBilledAddress] = useState('');
-  const [billedTin, setBilledTin] = useState('');
-  const [customerId, setCustomerId] = useState<string | null>(null);
-  const [saleType, setSaleType] = useState<'cash' | 'charge'>('charge');
-  const [biNumber, setBiNumber] = useState('');
-  const [biDate, setBiDate] = useState(todayLocal());
-  const [paymentTerms, setPaymentTerms] = useState('');
-  const [dueDate, setDueDate] = useState('');
-  const [dueDate2, setDueDate2] = useState('');
-  const [dpPercent, setDpPercent] = useState('');
-  const [saving, setSaving] = useState(false);
-
-  // The discount is the one totals figure that is only ever typed. Strings, not numbers: a blank
-  // field means "not on the PO", which is a different fact from zero, and the server stores it as NULL.
-  const [t, setT] = useState({ lessDiscount: '' });
-  const setTot = (k: keyof typeof t, v: string) => setT(p => ({ ...p, [k]: v }));
-  // How the other totals boxes are computed from the lines, and the boxes she has typed over.
-  const [treatment, setTreatment] = useState<VatTreatment>('vatable');
-  const [pricesIncludeVat, setPricesIncludeVat] = useState(true);
-  const [withholding, setWithholding] = useState<Withholding>('none');
-  const [customWht, setCustomWht] = useState('');
-  const [ovr, setOvr] = useState<Partial<Record<BiBox, string>>>({});
-
-  // Pull the delivery's lines and client header as soon as a DR is chosen.
-  useEffect(() => {
-    if (!drId) { setSrc(null); setItems([]); return; }
-    let cancelled = false;
-    setPulling(true);
-    api<SourceDr>(`/billing-invoices/source-dr/${drId}`)
-      .then(d => {
-        if (cancelled) return;
-        setSrc(d);
-        setItems((d.items || []).map(it => ({ ...it, unit_price: '', amount: '' })));
-        setBilledTo(prev => (prev.trim() ? prev : d.billedTo || ''));
-        setBilledAddress(prev => (prev.trim() ? prev : d.billedAddress || ''));
-        setBilledTin(prev => (prev.trim() ? prev : d.billedTin || ''));
-        setPaymentTerms(prev => (prev.trim() ? prev : d.paymentTerms || ''));
-        setCustomerId(d.customerId ?? null);
-      })
-      .catch(e => { if (!cancelled) { setSrc(null); setItems([]); toast.error(e.message || 'Could not load that delivery receipt'); } })
-      .finally(() => { if (!cancelled) setPulling(false); });
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [drId]);
-
-  const setLine = (i: number, k: keyof BiLine, v: string) =>
-    setItems(list => list.map((it, j) => (j === i ? { ...it, [k]: v } : it)));
-  const removeLine = (i: number) => setItems(list => list.filter((_, j) => j !== i));
-  const addLine = () => setItems(list => [...list, { description: '', quantity: '', unit: '', unit_price: '' }]);
-
-  // The line sum — shown ONLY as a cross-check against the PO. It is never sent as the total.
-  // Each line is rounded to the centavo first, as the server rounds it, so the sum matches what is stored.
-  // A cubic line priced PER LOAD is No. of loads x the typed price per load (exact); every other line is qty x unit price.
-  const lineAmt = (it: BiLine) => (isLoadBasis(it)
-    ? (perLoadAmount(it.loads, it.unit_price) ?? 0)
-    : Math.round((num(it.quantity) * num(it.unit_price) + Number.EPSILON) * 100) / 100);
-  const lineSum = useMemo(
-    () => items.reduce((n, it) => n + lineAmt(it), 0),
-    [items]);
-
-  // The totals block: computed from the lines, an edited box wins, the total follows the boxes shown.
-  const totals = useMemo(
-    () => computeBiTotals({ lineSum, treatment, pricesIncludeVat, withholding, customWithholding: customWht, discount: t.lessDiscount }, ovr),
-    [lineSum, treatment, pricesIncludeVat, withholding, customWht, t.lessDiscount, ovr]);
-  const shown = totals.shown;
-
-  // A granular project DR can be a dozen material lines the client never asked to see itemised;
-  // their PO says "fabrication of X". This collapses them into one service line at the same money.
-  const collapse = () => {
-    if (items.length === 0) return;
-    setItems([{
-      description: src?.sourceName || 'Services rendered',
-      quantity: 1, unit: 'lot', unit_price: money2(lineSum),
-    }]);
-    toast.success('Collapsed into a single service line — edit the description to match the PO');
-  };
-
-  const save = async () => {
-    if (!drId) { toast.error('Pick the delivery receipt this invoice is for'); return; }
-    if (!biNumber.trim()) { toast.error('Enter the BI number from the booklet'); return; }
-    if (!billedTo.trim()) { toast.error('Billed-to name is required'); return; }
-    if (!biDate) { toast.error('An invoice date is required'); return; }
-    if (items.length === 0) { toast.error('A billing invoice needs at least one line item'); return; }
-    if (items.some(it => String(it.unit_price ?? '').trim() === '')) { toast.error('Every line needs a unit price — copy it from the PO'); return; }
-    if (!shown.totalAmountDue.trim()) { toast.error('Total amount due is required — enter the prices so it can be computed, or type it from the client PO'); return; }
-    setSaving(true);
-    try {
-      await api('/billing-invoices', { method: 'POST', body: JSON.stringify({
-        biNumber: biNumber.trim(),
-        deliveryReceiptId: Number(drId),
-        customerId: customerId || null,
-        billedTo: billedTo.trim(),
-        billedAddress: billedAddress.trim() || null,
-        billedTin: billedTin.trim() || null,
-        saleType, biDate,
-        paymentTerms: paymentTerms.trim() || null,
-        dueDate: dueDate || null, dueDate2: dueDate2 || null, dpPercent: dpPercent.trim() || null,
-        items: items.map(it => ({
-          description: String(it.description || '').trim(),
-          quantity: it.quantity, unit: it.unit || '', unit_price: it.unit_price,
-          ...cubicKeys({ ...it, price_per_load: it.unit_price }),
-        })),
-        ...shown,
-        lessDiscount: t.lessDiscount,
-      }) });
-      toast.success(`BI No. ${biNumber.trim()} recorded`);
-      onCreated();
-    } catch (e: any) {
-      toast.error(e.message || 'Could not save the billing invoice');
-    } finally { setSaving(false); }
-  };
-
-  const liveBi = (src?.existingInvoices || []).filter(x => !x.voidedAt);
-
-  // A computed box. Typing over it marks it "edited" and it then stays as typed through further line
-  // edits until the reset icon puts the computed value back.
-  const box = (k: BiBox, label: string, required = false) => {
-    const edited = k in ovr;
-    return (
-      <div style={{ marginBottom: '14px' }}>
-        <label style={S.label}>
-          {label}
-          {edited && (
-            <span style={{ marginLeft: '6px', fontWeight: 600, fontSize: '10px', color: '#92400e', background: '#fef3c7', border: '1px solid #fcd34d', borderRadius: '999px', padding: '1px 6px', whiteSpace: 'nowrap' }}>
-              edited
-              <button type="button" title="Reset to the computed value" onClick={() => setOvr(p => { const n = { ...p }; delete n[k]; return n; })}
-                style={{ marginLeft: '4px', border: 'none', background: 'none', cursor: 'pointer', padding: 0, color: '#92400e', verticalAlign: 'middle' }}>
-                <RotateCcw size={11} />
-              </button>
-            </span>
-          )}
-        </label>
-        <TextInput value={shown[k]} onChange={e => setOvr(p => ({ ...p, [k]: e.target.value }))}
-          placeholder={required ? '0.00' : '—'} inputMode="decimal" />
-      </div>
-    );
-  };
-
-  return (
-    <Modal title="New Billing Invoice" onClose={onClose} wide
-      footer={<><GhostBtn onClick={onClose}>Cancel</GhostBtn><PrimaryBtn onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save invoice'}</PrimaryBtn></>}>
-
-      {/* 1 — which delivery is being billed */}
-      <Field label="Bill for this delivery receipt *">
-        <select value={drId} onChange={e => setDrId(e.target.value)} style={{ ...S.input, appearance: 'none', cursor: 'pointer' }}>
-          <option value="">Select a delivery receipt…</option>
-          {drs.map(d => (
-            <option key={d.id} value={d.id}>
-              {`DR ${d.drNumber} — ${d.deliveredTo}${d.sourceName ? ` — ${d.sourceName}` : ''}`}
-            </option>
-          ))}
-        </select>
-      </Field>
-      {drs.length === 0 && (
-        <p style={{ fontSize: '12px', color: '#b45309', marginTop: '-6px' }}>
-          No live delivery receipts to bill. Issue a DR first — an invoice is always raised from one.
-        </p>
-      )}
-      {liveBi.length > 0 && (
-        <p style={{ fontSize: '12px', color: '#b45309', display: 'flex', alignItems: 'center', gap: '5px' }}>
-          <AlertTriangle size={13} /> This delivery is already invoiced on BI No. {liveBi.map(x => x.biNumber).join(', ')}. One invoice per PO is the norm — collect in parts rather than issuing a second.
-        </p>
-      )}
-
-      {/* 2 — the lines, pre-filled from the DR */}
-      <div style={{ marginBottom: '14px' }}>
-        <label style={S.label}>Line items — carried over from the delivery receipt; prices typed from the PO</label>
-        {pulling ? <div style={{ fontSize: '13px', color: '#8a8a8a', padding: '10px 0' }}>Loading the delivery&rsquo;s lines…</div>
-          : !drId ? <div style={{ fontSize: '13px', color: '#8a8a8a', padding: '10px 0' }}>Pick a delivery receipt above and its lines appear here.</div>
-          : null}
-
-        {items.length > 0 && (
-          <table style={{ ...S.table, marginTop: '4px' }}>
-            <thead><tr>
-              <th style={S.th}>DESCRIPTION</th>
-              <th style={{ ...S.th, width: '70px' }}>QTY</th>
-              <th style={{ ...S.th, width: '80px' }}>UNIT</th>
-              <th style={{ ...S.th, width: '110px' }}>UNIT PRICE</th>
-              <th style={{ ...S.th, width: '110px', textAlign: 'right' }}>AMOUNT</th>
-              <th style={{ ...S.th, width: '34px' }}></th>
-            </tr></thead>
-            <tbody>
-              {items.map((it, i) => (
-                <tr key={i}>
-                  <td style={S.td}><TextInput value={String(it.description ?? '')} onChange={e => setLine(i, 'description', e.target.value)} />
-                    {cubicBreakdownText(it) && <div style={{ fontSize: '11px', color: '#5a5a5a', marginTop: '3px' }} data-cubic-breakdown>{cubicBreakdownText(it)}
-                      <div style={{ marginTop: '3px', maxWidth: '170px' }}><PriceBasisSelect value={isLoadBasis(it) ? 'load' : 'cum'} onChange={v => setLine(i, 'price_basis', v)} /></div></div>}</td>
-                  <td style={S.td}><TextInput value={String(it.quantity ?? '')} onChange={e => setLine(i, 'quantity', e.target.value)} /></td>
-                  <td style={S.td}><TextInput value={String(it.unit ?? '')} list={UNIT_DATALIST_ID} onChange={e => setLine(i, 'unit', e.target.value)} /></td>
-                  <td style={S.td}><TextInput value={String(it.unit_price ?? '')} onChange={e => setLine(i, 'unit_price', e.target.value)} inputMode="decimal" placeholder={isLoadBasis(it) ? 'Price per load' : '0.00'} title={isLoadBasis(it) ? 'Price per load' : undefined} /></td>
-                  {/* qty x unit price — the one multiply, recomputed server-side on save. */}
-                  <td style={{ ...S.td, textAlign: 'right', color: '#5a5a5a' }}>
-                    {String(it.unit_price ?? '').trim() === '' ? '—' : peso(lineAmt(it))}
-                  </td>
-                  <td style={{ ...S.td, textAlign: 'right' }}>
-                    <button title="Remove this line" style={{ ...S.rowBtn, color: '#b91c1c' }} onClick={() => removeLine(i)}>×</button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-        <UnitDatalist />
-        {drId && !pulling && (
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginTop: '6px' }}>
-            <button onClick={addLine} style={S.rowBtn}>+ Add a line</button>
-            {items.length > 1 && <button onClick={collapse} style={S.rowBtn}>Collapse into one service line</button>}
-            <span style={{ marginLeft: 'auto', fontSize: '12px', color: '#5a5a5a' }}>
-              Sum of lines: <b>{peso(lineSum)}</b>
-            </span>
-          </div>
-        )}
-        <p style={{ fontSize: '11px', color: '#8a8a8a', marginTop: '6px' }}>
-          The totals below are computed from these lines; adjust any box to match the client&rsquo;s PO.
-        </p>
-      </div>
-
-      {/* 3 — who is billed */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 16px' }}>
-        <Field label="Registered name (billed to) *"><TextInput value={billedTo} onChange={e => setBilledTo(e.target.value)} placeholder="Client name as it should print" /></Field>
-        <Field label="TIN"><TextInput value={billedTin} onChange={e => setBilledTin(e.target.value)} placeholder="000-000-000-0000" /></Field>
-      </div>
-      <Field label="Business address"><TextInput value={billedAddress} onChange={e => setBilledAddress(e.target.value)} /></Field>
-
-      {/* 4 — the typed figures from the PO */}
-      <div style={{ border: '1px solid #e5e5e5', borderRadius: '8px', padding: '12px 14px 2px', margin: '6px 0 14px' }}>
-        <div style={{ fontSize: '12px', fontWeight: 600, color: '#000', marginBottom: '2px' }}>Copied from the client&rsquo;s purchase order</div>
-        <p style={{ fontSize: '11px', color: '#8a8a8a', margin: '0 0 10px' }}>
-          These figures are computed from the items above and can be adjusted to match the PO. Type over any box to set it
-          yourself (it is marked &ldquo;edited&rdquo; and the reset icon brings the computed value back); the total follows the boxes as shown.
-        </p>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0 14px', marginBottom: '10px' }}>
-          <Field label="VAT treatment">
-            <select value={treatment} onChange={e => setTreatment(e.target.value as VatTreatment)} style={{ ...S.input, appearance: 'none', cursor: 'pointer' }}>
-              <option value="vatable">VATable</option>
-              <option value="exempt">VAT-exempt</option>
-              <option value="zero">Zero-rated</option>
-            </select>
-          </Field>
-          <Field label="Prices include VAT">
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px', paddingTop: '6px', opacity: treatment === 'vatable' ? 1 : 0.5 }}>
-              <input type="checkbox" checked={pricesIncludeVat} disabled={treatment !== 'vatable'} onChange={e => setPricesIncludeVat(e.target.checked)} />
-              {pricesIncludeVat ? 'Yes — VAT-inclusive prices' : 'No — VAT added on top'}
-            </label>
-          </Field>
-          <Field label="Withholding">
-            <div style={{ display: 'flex', gap: '6px' }}>
-              <select value={withholding} onChange={e => setWithholding(e.target.value as Withholding)} style={{ ...S.input, appearance: 'none', cursor: 'pointer' }}>
-                <option value="none">None</option>
-                <option value="1">1%</option>
-                <option value="2">2%</option>
-                <option value="custom">Custom amount</option>
-              </select>
-              {withholding === 'custom' && <TextInput value={customWht} onChange={e => setCustomWht(e.target.value)} placeholder="0.00" inputMode="decimal" />}
-            </div>
-          </Field>
-        </div>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0 14px' }}>
-          {box('vatableSales', 'VATable sales')}
-          {box('vatExemptSales', 'VAT-exempt sales')}
-          {box('zeroRatedSales', 'Zero-rated sales')}
-          {box('lessVat', 'Less: VAT')}
-          {box('netOfVat', 'Net of VAT')}
-          {box('vatAmount', 'Add: VAT')}
-          <Field label="Less: discount">
-            <TextInput value={t.lessDiscount} onChange={e => setTot('lessDiscount', e.target.value)} placeholder="—" inputMode="decimal" />
-          </Field>
-          {box('lessWithholding', 'Less: withholding')}
-          {box('totalAmountDue', 'TOTAL AMOUNT DUE *', true)}
-        </div>
-        {totals.warnings.length > 0 && (
-          <div style={{ fontSize: '12px', color: '#92400e', background: '#fffbeb', border: '1px solid #fcd34d', borderRadius: '8px', padding: '8px 10px', margin: '0 0 12px', display: 'flex', gap: '6px' }}>
-            <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
-            <div>{totals.warnings.map(w => <div key={w}>{w}</div>)}<div style={{ color: '#a16207' }}>The figures are saved as shown — this is only a heads-up.</div></div>
-          </div>
-        )}
-      </div>
-
-      {/* 5 — terms, collection dates and the booklet */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 16px' }}>
-        <Field label="Sale type">
-          <div style={{ display: 'flex', gap: '18px', paddingTop: '6px' }}>
-            {(['charge', 'cash'] as const).map(v => (
-              <label key={v} style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '13px', textTransform: 'capitalize' }}>
-                <input type="radio" checked={saleType === v} onChange={() => setSaleType(v)} />{v} sale
-              </label>
-            ))}
-          </div>
-        </Field>
-        <Field label="Payment terms">
-          <TextInput value={paymentTerms} onChange={e => setPaymentTerms(e.target.value)} list="bi-terms-presets" placeholder="e.g. 30 days" />
-          <datalist id="bi-terms-presets">{BI_TERMS_PRESETS.map(p => <option key={p} value={p} />)}</datalist>
-        </Field>
-      </div>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '0 16px' }}>
-        <Field label="Due date"><TextInput type="date" value={dueDate} onChange={e => setDueDate(e.target.value)} /></Field>
-        <Field label="Second due date (split terms)"><TextInput type="date" value={dueDate2} onChange={e => setDueDate2(e.target.value)} /></Field>
-        <Field label="Down payment %"><TextInput value={dpPercent} onChange={e => setDpPercent(e.target.value)} placeholder="e.g. 50" inputMode="decimal" /></Field>
-      </div>
-      <p style={{ fontSize: '11px', color: '#8a8a8a', marginTop: '-6px' }}>
-        Leave the due date blank for COD or a plain net-N term and it is worked out from the terms and the invoice date.
-        For 50/50, set the down-payment date as the due date, the balance date as the second, and the DP percent.
-      </p>
-
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0 16px' }}>
-        <Field label="BI No. from the booklet *">
-          <TextInput value={biNumber} onChange={e => setBiNumber(e.target.value)} placeholder="e.g. 0881" />
-        </Field>
-        <Field label="Invoice date *"><TextInput type="date" value={biDate} onChange={e => setBiDate(e.target.value)} /></Field>
-      </div>
-      <p style={{ fontSize: '11px', color: '#8a8a8a', display: 'flex', alignItems: 'center', gap: '5px' }}>
-        <FileText size={12} /> The BI number is the one pre-printed on the physical booklet — it is never generated, and each sheet can only be recorded once.
-      </p>
-    </Modal>
   );
 }
 
@@ -810,7 +468,7 @@ export function Receivables({ api, isAdmin, focusId = null }: { api: Api; isAdmi
                           {!detail ? <span style={{ color: '#8a8a8a', fontSize: '13px' }}>Loading the payment history…</span> : (
                             <div>
                               <div style={{ fontSize: '12px', color: '#5a5a5a', marginBottom: '8px' }}>
-                                DR {detail.drNumber} · {detail.sourceKind} · {detail.sourceName || '—'}
+                                {[detail.drNumber ? `DR ${detail.drNumber}` : 'No DR', detail.sourceKind, detail.sourceName].filter(Boolean).join(' · ')}
                                 {detail.paymentTerms ? ` · terms: ${detail.paymentTerms}` : ''}
                                 {detail.overdue ? ` · ${peso(num(detail.amountOverdue))} overdue` : ''}
                                 {detail.status === 'overpaid' ? ' · ' : ''}

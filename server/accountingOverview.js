@@ -272,15 +272,18 @@ export function registerAccountingOverview(app, d) {
       // date; a trading deal's CREATED DATE (all in Manila time). Completed contracts still count in "This month" and
       // "This year"; "All active" leaves them out (Completed status). A price of 0 / blank = not priced yet: left out of
       // the total and counted instead.
-      // Billed = "Total Sales" (sum of line amounts, as printed) of the NON-VOIDED billing invoices on those contracts'
-      // Delivery Receipts. Not yet billed = Total Sales - Billed, floored at 0.
+      // Billed = "Total Sales" (sum of line amounts, as printed) of the NON-VOIDED billing invoices linked to those
+      // contracts -- by the invoice's OWN trading_id / project_id (a DR-based invoice copies them from its DR, and an
+      // invoice raised without a DR names the deal or project itself). An invoice tied to no deal or project bills no
+      // contract, so it is not in this figure. Not yet billed = Total Sales - Billed, floored at 0.
       const salesC = (items) => (Array.isArray(items) ? items : []).reduce((n, it) => {
         const v = Number(String(it && it.amount != null ? it.amount : '').replace(/,/g, ''));
         return n + (Number.isFinite(v) ? Math.round(v * 100) : 0);
       }, 0);
       const billedBy = new Map();
       for (const b of (await query(
-        `SELECT dr.project_id, dr.trading_id, bi.items FROM billing_invoices bi JOIN delivery_receipts dr ON dr.id = bi.delivery_receipt_id WHERE bi.voided_at IS NULL`)).rows) {
+        `SELECT bi.project_id, bi.trading_id, bi.items FROM billing_invoices bi
+          WHERE bi.voided_at IS NULL AND (bi.project_id IS NOT NULL OR bi.trading_id IS NOT NULL)`)).rows) {
         const k = b.project_id ? `project:${b.project_id}` : `trading:${b.trading_id}`;
         billedBy.set(k, (billedBy.get(k) || 0) + salesC(b.items));
       }

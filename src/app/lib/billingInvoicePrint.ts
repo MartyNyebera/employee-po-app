@@ -61,7 +61,7 @@ const esc = (v: unknown): string =>
 
 // A calendar date, formatted from its Y-M-D parts. `new Date('2026-10-13')` is UTC midnight and
 // would print the 12th in Manila.
-const dayFmt = (d?: string | null): string => {
+export const dayFmt = (d?: string | null): string => {
   if (!d) return '';
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(d));
   if (!m) return String(d);
@@ -72,7 +72,7 @@ const dayFmt = (d?: string | null): string => {
 
 // Money with thousands separators and exactly two decimals. No peso sign: the BIR form carries
 // the currency in its own column heading, and the booklet's amount column has none.
-const amt = (v: number | string | null | undefined): string => {
+export const amt = (v: number | string | null | undefined): string => {
   if (v === null || v === undefined || String(v).trim() === '') return '';
   const n = Number(String(v).replace(/,/g, ''));
   if (!Number.isFinite(n)) return '';
@@ -80,48 +80,11 @@ const amt = (v: number | string | null | undefined): string => {
 };
 
 // The booklet's ruled lines run on whether or not the invoice fills them.
-const MIN_ROWS = 10;
+export const MIN_ROWS = 10;
 
-export function printBillingInvoice(bi: PrintableBi): { ok: boolean; error?: string } {
-  const w = window.open('', '_blank');
-  if (!w) return { ok: false, error: 'Please allow popups to print the billing invoice' };
-
-  const lines = Array.isArray(bi.items) ? bi.items : [];
-  const rows = lines.map(it => `
-    <tr>
-      <td class="c-desc">${esc(lineDescription(it, it.description))}</td>
-      <td class="c-qty">${esc(lineQty(it, it.quantity))}</td>
-      <td class="c-unit">${esc(lineUnit(it, it.unit || ''))}</td>
-      <td class="c-money">${esc(amt(linePrice(it, it.unit_price ?? null)))}</td>
-      <td class="c-money">${esc(amt(it.amount ?? null))}</td>
-    </tr>`).join('');
-  const filler = Array.from({ length: Math.max(0, MIN_ROWS - lines.length) },
-    () => '<tr><td class="c-desc">&nbsp;</td><td class="c-qty">&nbsp;</td><td class="c-unit">&nbsp;</td><td class="c-money">&nbsp;</td><td class="c-money">&nbsp;</td></tr>').join('');
-
-  // The ONE derived figure on the page: the sum of the line amounts. Everything below it is typed.
-  const lineSum = lines.reduce((n, it) => {
-    const v = Number(String(it.amount ?? '').replace(/,/g, ''));
-    return n + (Number.isFinite(v) ? v : 0);
-  }, 0);
-
-  const isCash = String(bi.saleType || '').toLowerCase() === 'cash';
-  const mark = (on: boolean) => `<span class="tick">${on ? 'X' : '&nbsp;'}</span>`;
-
-  // label / value / emphasised. Rendered in the BIR form's order.
-  const totalRows: [string, string, boolean][] = [
-    ['Total Sales', amt(lineSum), false],
-    ['VATable Sales', amt(bi.vatableSales ?? null), false],
-    ['VAT-Exempt Sales', amt(bi.vatExemptSales ?? null), false],
-    ['Zero-Rated Sales', amt(bi.zeroRatedSales ?? null), false],
-    ['Less: VAT', amt(bi.lessVat ?? null), false],
-    ['Net of VAT', amt(bi.netOfVat ?? null), false],
-    ['Less: Discount', amt(bi.lessDiscount ?? null), false],
-    ['Add: VAT', amt(bi.vatAmount ?? null), false],
-    ['Less: Withholding Tax', amt(bi.lessWithholding ?? null), false],
-    ['TOTAL AMOUNT DUE', amt(bi.totalAmountDue ?? null), true],
-  ];
-
-  const css = `
+// The invoice's own content styles and the constants its layout depends on. Exported so the on-screen entry page
+// (crm/BillingInvoiceEditor) is drawn with the SAME rules as the paper; the print below uses them unchanged.
+export const BI_PRINT_CSS = `
   * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .bi-title { text-align: center; font-size: 15pt; font-weight: bold; letter-spacing: 2px; margin: 10px 0 4px; }
   /* Identical treatment to the DR's badge — this is the same family of document and must be
@@ -167,6 +130,46 @@ export function printBillingInvoice(bi: PrintableBi): { ok: boolean; error?: str
   .bi-void { position: fixed; top: 40%; left: 0; right: 0; text-align: center; font-size: 56pt;
              font-weight: bold; color: rgba(193,18,31,0.22); letter-spacing: 10px; transform: rotate(-18deg); }
 `;
+
+export function printBillingInvoice(bi: PrintableBi): { ok: boolean; error?: string } {
+  const w = window.open('', '_blank');
+  if (!w) return { ok: false, error: 'Please allow popups to print the billing invoice' };
+
+  const lines = Array.isArray(bi.items) ? bi.items : [];
+  const rows = lines.map(it => `
+    <tr>
+      <td class="c-desc">${esc(lineDescription(it, it.description))}</td>
+      <td class="c-qty">${esc(lineQty(it, it.quantity))}</td>
+      <td class="c-unit">${esc(lineUnit(it, it.unit || ''))}</td>
+      <td class="c-money">${esc(amt(linePrice(it, it.unit_price ?? null)))}</td>
+      <td class="c-money">${esc(amt(it.amount ?? null))}</td>
+    </tr>`).join('');
+  const filler = Array.from({ length: Math.max(0, MIN_ROWS - lines.length) },
+    () => '<tr><td class="c-desc">&nbsp;</td><td class="c-qty">&nbsp;</td><td class="c-unit">&nbsp;</td><td class="c-money">&nbsp;</td><td class="c-money">&nbsp;</td></tr>').join('');
+
+  // The ONE derived figure on the page: the sum of the line amounts. Everything below it is typed.
+  const lineSum = lines.reduce((n, it) => {
+    const v = Number(String(it.amount ?? '').replace(/,/g, ''));
+    return n + (Number.isFinite(v) ? v : 0);
+  }, 0);
+
+  const isCash = String(bi.saleType || '').toLowerCase() === 'cash';
+  const mark = (on: boolean) => `<span class="tick">${on ? 'X' : '&nbsp;'}</span>`;
+
+  // label / value / emphasised. Rendered in the BIR form's order.
+  const totalRows: [string, string, boolean][] = [
+    ['Total Sales', amt(lineSum), false],
+    ['VATable Sales', amt(bi.vatableSales ?? null), false],
+    ['VAT-Exempt Sales', amt(bi.vatExemptSales ?? null), false],
+    ['Zero-Rated Sales', amt(bi.zeroRatedSales ?? null), false],
+    ['Less: VAT', amt(bi.lessVat ?? null), false],
+    ['Net of VAT', amt(bi.netOfVat ?? null), false],
+    ['Less: Discount', amt(bi.lessDiscount ?? null), false],
+    ['Add: VAT', amt(bi.vatAmount ?? null), false],
+    ['Less: Withholding Tax', amt(bi.lessWithholding ?? null), false],
+    ['TOTAL AMOUNT DUE', amt(bi.totalAmountDue ?? null), true],
+  ];
+
 
   const body = `
   ${bi.voidedAt ? '<div class="bi-void">VOID</div>' : ''}
@@ -220,7 +223,7 @@ export function printBillingInvoice(bi: PrintableBi): { ok: boolean; error?: str
     // Empty for the same reason as the DR: a BIR form centres its own title and uses the BIR
     // letterhead, not the shared bordered rectangle.
     docTitle: '',
-    css,
+    css: BI_PRINT_CSS,
     body,
     headerHtml: printBirHeaderHtml(),
     footerHtml: printFooterHtml(),

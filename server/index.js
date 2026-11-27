@@ -953,8 +953,9 @@ async function runMigrations() {
     // PO, because the client's PO is the document that gets paid and ours has to agree with it
     // to the centavo. The only arithmetic here is qty x unit_price per line and the line sum.
     //
-    // A BI is always raised FROM a delivery receipt (goods moved, now bill for them), which is
-    // also what ties it to exactly one trading deal or project — the DR already carries that.
+    // A BI was originally always raised FROM a delivery receipt, hence the NOT NULL in the CREATE
+    // below. The DR is now optional and the invoice carries its own link to the trading deal or
+    // project it bills: see the ALTERs after the indexes.
     //
     // bi_number is the pre-printed booklet number, typed by hand and UNIQUE, exactly like
     // dr_number. Cancelling is a VOID, never a DELETE.
@@ -1008,6 +1009,32 @@ async function runMigrations() {
       await query(`CREATE INDEX IF NOT EXISTS idx_billing_invoices_dr ON billing_invoices(delivery_receipt_id)`);
       await query(`CREATE INDEX IF NOT EXISTS idx_billing_invoices_date ON billing_invoices(bi_date DESC)`);
       await query(`CREATE INDEX IF NOT EXISTS idx_billing_invoices_due ON billing_invoices(due_date)`);
+
+      // THE DELIVERY RECEIPT IS OPTIONAL. An invoice can be raised with no DR behind it (a service, a
+      // progress billing), so delivery_receipt_id is nullable -- the FK and its RESTRICT stay for the
+      // invoices that do have one. What an invoice bills is recorded ON THE INVOICE: trading_id or
+      // project_id (at most one, both optional). A DR-based invoice copies them from its DR when it is
+      // saved, and the rows that existed before this are backfilled once below, so every screen and
+      // report reads the invoice's own link and never has to reach through the DR.
+      await query(`ALTER TABLE billing_invoices ALTER COLUMN delivery_receipt_id DROP NOT NULL`);
+      await query(`ALTER TABLE billing_invoices ADD COLUMN IF NOT EXISTS trading_id TEXT REFERENCES tradings(id) ON DELETE RESTRICT`);
+      await query(`ALTER TABLE billing_invoices ADD COLUMN IF NOT EXISTS project_id TEXT REFERENCES projects(id) ON DELETE RESTRICT`);
+      await query(`DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'billing_invoices_one_target') THEN
+          ALTER TABLE billing_invoices ADD CONSTRAINT billing_invoices_one_target
+            CHECK (trading_id IS NULL OR project_id IS NULL);
+        END IF;
+      END $$`);
+      // Only rows that have a DR and no link yet: idempotent, and it never overwrites a link.
+      await query(`
+        UPDATE billing_invoices bi
+           SET trading_id = dr.trading_id, project_id = dr.project_id
+          FROM delivery_receipts dr
+         WHERE dr.id = bi.delivery_receipt_id
+           AND bi.trading_id IS NULL AND bi.project_id IS NULL
+           AND (dr.trading_id IS NOT NULL OR dr.project_id IS NOT NULL)`);
+      await query(`CREATE INDEX IF NOT EXISTS idx_billing_invoices_trading ON billing_invoices(trading_id)`);
+      await query(`CREATE INDEX IF NOT EXISTS idx_billing_invoices_project ON billing_invoices(project_id)`);
 
       // RECEIVABLES. One row per collection against an invoice, so a 50/50 client is simply two
       // rows. The balance and the paid/partial/unpaid status are DERIVED from these rows at read
@@ -9975,15 +10002,17 @@ const BI_SELECT = `
          to_char(bi.due_date, 'YYYY-MM-DD')   AS due_date_text,
          to_char(bi.due_date_2, 'YYYY-MM-DD') AS due_date_2_text,
          to_char((NOW() AT TIME ZONE 'Asia/Manila')::date, 'YYYY-MM-DD') AS today,
-         dr.dr_number, dr.trading_id, dr.project_id,
+         dr.dr_number,
          to_char(dr.dr_date, 'YYYY-MM-DD') AS dr_date_text,
          COALESCE(t.name, p.name) AS source_name,
          COALESCE(pay.paid, 0)    AS paid_total,
          COALESCE(pay.n, 0)       AS payment_count
     FROM billing_invoices bi
-    JOIN delivery_receipts dr ON dr.id = bi.delivery_receipt_id
-    LEFT JOIN tradings t ON t.id = dr.trading_id
-    LEFT JOIN projects p ON p.id = dr.project_id
+    -- The DR is optional, so it is a LEFT JOIN and only supplies its number and date. What the invoice
+    -- bills (trading_id / project_id, in bi.*) is the invoice's OWN link, never read through the DR.
+    LEFT JOIN delivery_receipts dr ON dr.id = bi.delivery_receipt_id
+    LEFT JOIN tradings t ON t.id = bi.trading_id
+    LEFT JOIN projects p ON p.id = bi.project_id
     LEFT JOIN (SELECT billing_invoice_id, SUM(amount) AS paid, COUNT(*) AS n
                  FROM invoice_payments WHERE voided_at IS NULL
                 GROUP BY billing_invoice_id) pay ON pay.billing_invoice_id = bi.id`;
@@ -10016,9 +10045,12 @@ function mapBillingInvoice(r) {
 
   return {
     id: Number(r.id), serialNo: r.serial_no, biNumber: r.bi_number,
-    deliveryReceiptId: Number(r.delivery_receipt_id), drNumber: r.dr_number ?? null,
+    // null when the invoice was raised without a delivery receipt.
+    deliveryReceiptId: r.delivery_receipt_id == null ? null : Number(r.delivery_receipt_id), drNumber: r.dr_number ?? null,
     drDate: r.dr_date_text ?? null,
-    sourceKind: r.trading_id ? 'trading' : 'project', sourceName: r.source_name ?? null,
+    // What it bills: the invoice's own link. null/null when it is tied to no deal or project.
+    sourceKind: r.trading_id ? 'trading' : r.project_id ? 'project' : null, sourceName: r.source_name ?? null,
+    tradingId: r.trading_id ?? null, projectId: r.project_id ?? null,
     customerId: r.customer_id ?? null,
     billedTo: r.billed_to, billedAddress: r.billed_address ?? null, billedTin: r.billed_tin ?? null,
     saleType: r.sale_type, biDate: r.bi_date_text, paymentTerms: r.payment_terms ?? null,
@@ -10133,8 +10165,15 @@ app.post('/api/billing-invoices', requireRole(biRoles), async (req, res) => {
   if (!biNumber) return res.status(400).json({ error: 'The official BI number from the booklet is required' });
   if (biNumber.length > 40) return res.status(400).json({ error: 'BI number is too long (40 characters max)' });
 
-  const drId = String(b.deliveryReceiptId ?? '').trim();
-  if (!/^\d+$/.test(drId)) return res.status(400).json({ error: 'A billing invoice must be raised from a delivery receipt' });
+  // FROM A DELIVERY RECEIPT, or WITHOUT one. With a DR, what the invoice bills is copied from the DR (the
+  // body's tradingId/projectId are ignored). Without one, the invoice may name the trading deal OR the
+  // project it bills -- at most one, and neither is required.
+  const drRaw = String(b.deliveryReceiptId ?? '').trim();
+  if (drRaw !== '' && !/^\d+$/.test(drRaw)) return res.status(400).json({ error: 'That delivery receipt does not exist' });
+  const drId = drRaw === '' ? null : drRaw;
+  let tradingId = drId ? null : (String(b.tradingId ?? '').trim() || null);
+  let projectId = drId ? null : (String(b.projectId ?? '').trim() || null);
+  if (tradingId && projectId) return res.status(400).json({ error: 'A billing invoice bills one trading deal OR one project, not both' });
 
   const billedTo = String(b.billedTo ?? '').trim();
   if (!billedTo) return res.status(400).json({ error: 'Billed-to name is required' });
@@ -10191,9 +10230,21 @@ app.post('/api/billing-invoices', requireRole(biRoles), async (req, res) => {
   const client = await getClient();
   try {
     await client.query('BEGIN');
-    const dr = await client.query('SELECT id, dr_number, voided_at FROM delivery_receipts WHERE id = $1', [drId]);
-    if (!dr.rows[0]) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'That delivery receipt does not exist' }); }
-    if (dr.rows[0].voided_at) { await client.query('ROLLBACK'); return res.status(400).json({ error: `DR No. ${dr.rows[0].dr_number} is voided — it cannot be billed` }); }
+    if (drId) {
+      const dr = await client.query('SELECT id, dr_number, voided_at, trading_id, project_id FROM delivery_receipts WHERE id = $1', [drId]);
+      if (!dr.rows[0]) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'That delivery receipt does not exist' }); }
+      if (dr.rows[0].voided_at) { await client.query('ROLLBACK'); return res.status(400).json({ error: `DR No. ${dr.rows[0].dr_number} is voided — it cannot be billed` }); }
+      // The invoice carries the same deal/project link its DR does, so it is found the same way as any other.
+      tradingId = dr.rows[0].trading_id ?? null;
+      projectId = dr.rows[0].project_id ?? null;
+    } else {
+      if (tradingId && !(await client.query('SELECT 1 FROM tradings WHERE id = $1', [tradingId])).rows[0]) {
+        await client.query('ROLLBACK'); return res.status(400).json({ error: 'That trading deal does not exist' });
+      }
+      if (projectId && !(await client.query('SELECT 1 FROM projects WHERE id = $1', [projectId])).rows[0]) {
+        await client.query('ROLLBACK'); return res.status(400).json({ error: 'That project does not exist' });
+      }
+    }
 
     const serial = await nextBiSerial(client);
     const r = await client.query(
@@ -10201,15 +10252,15 @@ app.post('/api/billing-invoices', requireRole(biRoles), async (req, res) => {
          (serial_no, bi_number, delivery_receipt_id, customer_id, billed_to, billed_address, billed_tin,
           sale_type, bi_date, payment_terms, due_date, due_date_2, dp_percent, items,
           vatable_sales, vat_exempt_sales, zero_rated_sales, vat_amount, less_vat, net_of_vat,
-          less_discount, less_withholding, total_amount_due, created_by, created_by_id)
+          less_discount, less_withholding, total_amount_due, created_by, created_by_id, trading_id, project_id)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,
-               $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+               $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
        RETURNING id`,
       [serial, biNumber, drId, orNull(b.customerId), billedTo, orNull(b.billedAddress), orNull(b.billedTin),
        saleType, biDate, terms, dueDate, dueDate2, dpPercent, JSON.stringify(norm.items),
        totals.vatable_sales, totals.vat_exempt_sales, totals.zero_rated_sales, totals.vat_amount,
        totals.less_vat, totals.net_of_vat, totals.less_discount, totals.less_withholding,
-       totalDue.value, req.user?.name || null, req.user?.id != null ? String(req.user.id) : null]
+       totalDue.value, req.user?.name || null, req.user?.id != null ? String(req.user.id) : null, tradingId, projectId]
     );
     await client.query('COMMIT');
     const full = await query(`${BI_SELECT} WHERE bi.id = $1`, [r.rows[0].id]);
